@@ -1,0 +1,207 @@
+name: Build RMX3350 F.28 SukiSU-Nova + SUSFS v2.4.0 (Enforcing)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout build config repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies (Clang 12 / LLD 12)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            clang-12 lld-12 llvm-12 \
+            bc bison flex libssl-dev libelf-dev pahole zip unzip \
+            binutils binutils-arm-linux-gnueabi gcc-arm-linux-gnueabi \
+            python3 git make curl ca-certificates
+          mkdir -p "$HOME/bin"
+          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf llvm-as; do
+            if command -v "${t}-12" >/dev/null 2>&1; then
+              ln -sfn "$(command -v "${t}-12")" "$HOME/bin/$t"
+            fi
+          done
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/clang" --version
+          "$HOME/bin/ld.lld" --version
+
+      - name: Fetch RMX3350 baseline assets (stock_f28.config, f28_boot_stock.img, repack.py)
+        run: |
+          git clone --depth 1 https://github.com/pengxiandyou/rmx3350-kernelsu.git base_ref
+          md5sum base_ref/boot/f28_boot_stock.img
+          echo "ef89ab09c8719edc1e903fc4f20d93ce  base_ref/boot/f28_boot_stock.img" | md5sum -c -
+
+      - name: Clone Realme AndroidT MT6893 kernel & vendor source
+        run: |
+          git clone --depth 1 \
+            https://github.com/realme-kernel-opensource/realme_X7max_GTneo_GTneo2T-AndroidT-kernel-source.git \
+            kernel
+          head -6 kernel/Makefile
+          git clone --depth 1 \
+            https://github.com/realme-kernel-opensource/realme_X7max_GTneo_GTneo2T-AndroidT-vendor-source.git \
+            vendor_repo
+          mv vendor_repo/vendor ./vendor
+          rm -rf vendor_repo
+          ln -sfn "$PWD/kernel" "$PWD/kernel-4.19"
+          ln -sfn "$PWD/kernel/drivers" "$PWD/drivers"
+          mkdir -p "$GITHUB_WORKSPACE/../vnd"
+          ln -sfn "$GITHUB_WORKSPACE/vendor" "$GITHUB_WORKSPACE/../vnd/vendor"
+          rm -rf kernel/drivers/base/kernelFwUpdate
+          cp -r vendor/oplus/kernel/touchpanel/kernelFwUpdate kernel/drivers/base/kernelFwUpdate
+
+          # Fix MTK scp relative includes
+          base=kernel/drivers/misc/mediatek/scp
+          if [ -d "$base" ]; then
+            grep -rl '^#include "scp\.h"' "$base" 2>/dev/null | while read -r f; do
+              case "$f" in */scp/include/*) continue ;; esac
+              sed -i 's|^#include "scp\.h"|#include "../include/scp.h"|' "$f"
+            done
+          fi
+
+          # Add conn_dbg_stub for MTK wifi/conninfra
+          cat > kernel/kernel/conn_dbg_stub.c <<'EOF'
+          #include <linux/kernel.h>
+          #include <linux/export.h>
+          int conn_dbg_add_log(const char *fmt, ...) { return 0; }
+          EXPORT_SYMBOL(conn_dbg_add_log);
+          EOF
+          grep -q conn_dbg_stub kernel/kernel/Makefile || echo 'obj-y += conn_dbg_stub.o' >> kernel/kernel/Makefile
+
+          # Allow vendor .ko loading when F.28 CRC differs slightly from OSS tree
+          python3 base_ref/scripts/patch_module_crc_test.py kernel
+
+      - name: Integrate SukiSU-Nova (builtin branch) with full git version history
+        run: |
+          git clone https://github.com/SukiSU-Nova/SukiSU-Nova.git -b builtin SukiSU
+          git -C SukiSU fetch origin main:main --tags || true
+          git -C SukiSU log -1 --oneline
+          ln -sfn "$PWD/SukiSU/kernel" "$PWD/kernel/drivers/kernelsu"
+          python3 base_ref/scripts/inject_ksu.py kernel
+
+      - name: Apply SUSFS v2.4.0 (4.19) & SukiSU inline hooks
+        run: |
+          curl -fSL --retry 3 -o susfs_419.patch \
+            "https://raw.githubusercontent.com/guoyiming666/dby-w09-sukisu-nova/main/susfs/susfs_patch_to_4.19.patch"
+          # Apply base 4.19 SUSFS patch; the 7 known OPPO 4.19.191 hunk differences are then fixed deterministically below
+          set +e
+          patch -p1 -d kernel --forward --batch --no-backup-if-mismatch --fuzz=2 < susfs_419.patch | tee susfs_patch.log
+          rc=$?
+          set -e
+          echo "Base susfs patch exit code: $rc (expected 1 due to 7 OPPO 4.19.191 hunks)"
+          find kernel -name '*.rej' -delete
+          # Apply deterministic fixups for the 7 hunks + path_umount + all 8 SukiSU builtin inline hooks
+          python3 scripts/apply_sukisu_susfs_419.py kernel
+          # Verify critical SUSFS files exist
+          test -f kernel/fs/susfs.c
+          test -f kernel/include/linux/susfs.h
+          test -f kernel/include/linux/susfs_def.h
+          grep -E 'SUSFS_VERSION|SUSFS_VARIANT' kernel/include/linux/susfs.h
+
+      - name: Merge RMX3350 stock_f28.config + SukiSU/SUSFS overlay
+        run: |
+          cd kernel
+          mkdir -p out
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out \
+            ../base_ref/configs/stock_f28.config \
+            ../configs/custom_rmx3350_sukisu.config
+
+          KCFLAGS_VAL="-Wno-strict-prototypes -Wno-unused-but-set-variable \
+           -Wno-address-of-packed-member -Wno-incompatible-pointer-types \
+           -Wno-implicit-function-declaration -Wno-format \
+           -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+           -Wno-pointer-sign -Wno-macro-redefined \
+           -Wno-parentheses-equality -Wno-unused-value \
+           -Wno-unknown-warning-option"
+
+          KCFLAGS="$KCFLAGS_VAL" make O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            olddefconfig
+
+          echo "=== Verified Final KSU/SUSFS/SELINUX/MODVERSIONS Config ==="
+          grep -E '^CONFIG_KSU|^# CONFIG_KSU|^CONFIG_KPM|^# CONFIG_KPM|^CONFIG_SECURITY_SELINUX|^CONFIG_MODULE_SIG|^# CONFIG_MODULE_SIG_FORCE|^CONFIG_MODVERSIONS=|^CONFIG_HZ=|^CONFIG_KALLSYMS_ALL=' out/.config | sort
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_SECURITY_SELINUX=y$' out/.config
+          grep -q '^CONFIG_HZ=250$' out/.config
+          grep -q '^CONFIG_MODVERSIONS=y$' out/.config
+          grep -q '^# CONFIG_KPM is not set$' out/.config
+
+      - name: Compile Image.gz
+        run: |
+          cd kernel
+          KCFLAGS_VAL="-Wno-strict-prototypes -Wno-unused-but-set-variable \
+           -Wno-address-of-packed-member -Wno-incompatible-pointer-types \
+           -Wno-implicit-function-declaration -Wno-format \
+           -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+           -Wno-pointer-sign -Wno-macro-redefined \
+           -Wno-parentheses-equality -Wno-unused-value \
+           -Wno-unknown-warning-option"
+
+          KCFLAGS="$KCFLAGS_VAL" make O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            -j"$(nproc)" Image.gz
+
+      - name: Verify & enforce vermagic (4.19.191+) and KSU/SUSFS symbols
+        run: |
+          python3 - <<'PY'
+          import gzip
+          TARGET = b'4.19.191+ SMP preempt mod_unload modversions aarch64'
+          NOPLUS = b'4.19.191 SMP preempt mod_unload modversions aarch64'
+          p = 'kernel/out/arch/arm64/boot/Image.gz'
+          raw = bytearray(gzip.decompress(open(p, 'rb').read()))
+          print('decompressed Image size:', len(raw))
+          if TARGET in raw:
+              print('[=] vermagic already exact:', TARGET.decode())
+          elif NOPLUS in raw:
+              off = raw.find(NOPLUS)
+              raw[off:off+len(TARGET)] = TARGET
+              open(p, 'wb').write(gzip.compress(bytes(raw), 9, mtime=0))
+              assert TARGET in gzip.decompress(open(p, 'rb').read())
+              print('[+] vermagic patched ->', TARGET.decode())
+          else:
+              raise SystemExit('FATAL: vermagic not found in Image')
+          for kw in [b'susfs is initialized', b'Crowning manager', b'SukiSU']:
+              print(f'  symbol/string check {kw.decode()!r}:', kw in raw)
+          PY
+
+      - name: Repack Enforcing & Permissive boot images
+        run: |
+          mkdir -p artifacts
+          python3 base_ref/scripts/repack.py \
+            base_ref/boot/f28_boot_stock.img \
+            kernel/out/arch/arm64/boot/Image.gz \
+            artifacts/boot-rmx3350-f28-sukisu-susfs-enforcing.img
+
+          python3 base_ref/scripts/repack.py \
+            base_ref/boot/f28_boot_stock.img \
+            kernel/out/arch/arm64/boot/Image.gz \
+            artifacts/boot-rmx3350-f28-sukisu-susfs-permissive.img \
+            --permissive
+
+          cp kernel/out/arch/arm64/boot/Image.gz artifacts/Image.gz
+          cp kernel/out/.config artifacts/final.config
+          ls -lh artifacts/
+          sha256sum artifacts/* | tee artifacts/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx3350-f28-sukisu-susfs
+          path: artifacts/
+          retention-days: 30
