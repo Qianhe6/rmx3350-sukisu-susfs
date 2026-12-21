@@ -83,7 +83,7 @@ def patch_susfs_fixups(kroot: Path) -> None:
         '#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n'
         '#endif\n'
         '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n',
-        "susfs_is_sdcard_android_data_not_decrypted",
+        "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;",
         "fs/namespace.c susfs headers",
     )
 
@@ -174,7 +174,7 @@ def patch_susfs_fixups(kroot: Path) -> None:
         'extern bool susfs_is_current_ksu_domain(void);\n'
         'extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n'
         '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n',
-        "susfs_is_sdcard_android_data_not_decrypted",
+        "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;",
         "fs/super.c susfs headers",
     )
 
@@ -611,25 +611,19 @@ def patch_sukisu_inline_hooks(kroot: Path) -> None:
         "drivers/input/input.c input_event hook",
     )
 
-    # 8. drivers/tty/pty.c: pts_unix98_lookup -> ksu_handle_devpts
+    # 8. 修复 SukiSU-Nova builtin extension/kpm/kpm.c:182 在 Linux 4.19 下的 3 参数 access_ok 宏
+    # （注：CONFIG_KSU_SUSFS=y 下 ksu_handle_devpts 并不定义，故已移除 drivers/tty/pty.c hook 以防链接失败）
+    kpm_c = kroot / "drivers" / "kernelsu" / "extension" / "kpm" / "kpm.c"
     replace_once(
-        kroot / "drivers" / "tty" / "pty.c",
-        'static struct tty_struct *pts_unix98_lookup(struct tty_driver *driver,\n'
-        '\t\tstruct file *file, int idx)\n'
-        '{\n'
-        '\tstruct tty_struct *tty;\n',
-        '#ifdef CONFIG_KSU\n'
-        'extern int ksu_handle_devpts(struct inode *inode);\n'
-        '#endif\n'
-        'static struct tty_struct *pts_unix98_lookup(struct tty_driver *driver,\n'
-        '\t\tstruct file *file, int idx)\n'
-        '{\n'
-        '\tstruct tty_struct *tty;\n\n'
-        '#ifdef CONFIG_KSU\n'
-        '\tksu_handle_devpts((struct inode *)file->f_path.dentry->d_inode);\n'
+        kpm_c,
+        '    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n',
+        '#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)\n'
+        '    if (!access_ok(VERIFY_WRITE, u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n'
+        '#else\n'
+        '    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;\n'
         '#endif\n',
-        "ksu_handle_devpts((struct inode *)file->f_path.dentry->d_inode)",
-        "drivers/tty/pty.c devpts hook",
+        "access_ok(VERIFY_WRITE, u64_to_user_ptr(cmd.result_code)",
+        "kpm.c Linux 4.19 3-arg access_ok",
     )
 
 
