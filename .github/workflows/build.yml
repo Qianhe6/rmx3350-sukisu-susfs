@@ -19,23 +19,24 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h
 
-      - name: Install build dependencies (Clang 12 / LLD 12)
+      - name: Install build dependencies (AOSP Clang r416183b + aarch64 binutils)
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
-            clang-12 lld-12 llvm-12 \
             bc bison flex libssl-dev libelf-dev pahole zip unzip \
-            binutils binutils-arm-linux-gnueabi gcc-arm-linux-gnueabi \
+            binutils binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi gcc-arm-linux-gnueabi \
             python3 git make curl ca-certificates
-          mkdir -p "$HOME/bin"
-          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf llvm-as; do
-            if command -v "${t}-12" >/dev/null 2>&1; then
-              ln -sfn "$(command -v "${t}-12")" "$HOME/bin/$t"
-            fi
-          done
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-          "$HOME/bin/clang" --version
-          "$HOME/bin/ld.lld" --version
+          mkdir -p "$HOME/clang"
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-12.0.0_r1/clang-r416183b.tar.gz"
+          curl -fsSL --retry 3 --connect-timeout 40 "$URL" -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C "$HOME/clang"
+          rm -f /tmp/clang.tar.gz
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/clang/bin/clang" --version
+          "$HOME/clang/bin/ld.lld" --version
+          which aarch64-linux-gnu-as && aarch64-linux-gnu-as --version | head -1
+          which arm-linux-gnueabi-as && arm-linux-gnueabi-as --version | head -1
 
       - name: Fetch RMX3350 baseline assets (stock_f28.config, f28_boot_stock.img, repack.py)
         run: |
