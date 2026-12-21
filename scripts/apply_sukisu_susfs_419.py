@@ -178,7 +178,7 @@ def patch_susfs_fixups(kroot: Path) -> None:
         "fs/super.c susfs headers",
     )
 
-    # 5. fs/notify/fdinfo.c: 补齐 slab.h 与 ../mount.h，并修复 Hunk #4（4.19 掩码写法）
+    # 5. fs/notify/fdinfo.c: 补齐 slab.h（fsnotify.h 已包含 ../mount.h，避免无 guard 重复包含），并修复 Hunk #4（4.19 掩码写法）
     fdinfo = kroot / "fs" / "notify" / "fdinfo.c"
     replace_once(
         fdinfo,
@@ -186,10 +186,9 @@ def patch_susfs_fixups(kroot: Path) -> None:
         '#include <linux/exportfs.h>\n'
         '#ifdef CONFIG_KSU_SUSFS\n'
         '#include <linux/slab.h>\n'
-        '#include "../mount.h"\n'
         '#endif // #ifdef CONFIG_KSU_SUSFS\n',
-        '#include "../mount.h"',
-        "fs/notify/fdinfo.c mount.h/slab.h include",
+        '#include <linux/slab.h>',
+        "fs/notify/fdinfo.c slab.h include",
     )
     replace_once(
         fdinfo,
