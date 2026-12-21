@@ -626,6 +626,18 @@ def patch_sukisu_inline_hooks(kroot: Path) -> None:
         "kpm.c Linux 4.19 3-arg access_ok",
     )
 
+    # 9. 修复 SukiSU-Nova builtin sulog/event.c:143 漏用 ksu_strncpy_from_user_nofault（Linux 4.19 无 5.8+ 的 strncpy_from_user_nofault）
+    sulog_ev = kroot / "drivers" / "kernelsu" / "sulog" / "event.c"
+    replace_once(
+        sulog_ev,
+        '        copied =\n'
+        '            strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));\n',
+        '        copied =\n'
+        '            ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));\n',
+        "ksu_strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg))",
+        "sulog/event.c Linux 4.19 ksu_strncpy_from_user_nofault",
+    )
+
 
 def main() -> int:
     kroot = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("kernel")
